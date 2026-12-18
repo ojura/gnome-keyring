@@ -165,6 +165,25 @@ retrieve_secret_into_pipe (Test *test,
 	return fds[0];
 }
 
+/* Calls Close on the request, as the portal frontend does when the caller exits */
+static GError *
+close_request (Test *test)
+{
+	GError *error = NULL;
+	g_autoptr(GVariant) reply = NULL;
+
+	reply = g_dbus_connection_call_sync (test->service.connection,
+					     test->service.bus_name,
+					     "/org/gnome/keyring/Portal/Request",
+					     "org.freedesktop.impl.portal.Request",
+					     "Close",
+					     NULL,
+					     G_VARIANT_TYPE ("()"),
+					     G_DBUS_CALL_FLAGS_NO_AUTO_START,
+					     5000, NULL, &error);
+	return error;
+}
+
 static void
 call_retrieve_secret (Test *test)
 {
@@ -214,6 +233,56 @@ test_portal_retrieve_secret_locked (Test *test,
 }
 
 /*
+ * After a call has replied, its request is gone: Close fails at once, and
+ * the next call returns the same secret.
+ */
+static void
+test_portal_retrieve_secret_after_close (Test *test,
+					 gconstpointer unused)
+{
+	guint8 buffer[128];
+	gsize bytes_read;
+	g_autoptr(GError) error = NULL;
+
+	call_retrieve_secret (test);
+	memcpy (buffer, test->buffer, sizeof(test->buffer));
+	bytes_read = test->bytes_read;
+
+	error = close_request (test);
+	g_assert_error (error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD);
+
+	call_retrieve_secret (test);
+	g_assert_cmpmem (buffer, bytes_read, test->buffer, test->bytes_read);
+}
+
+/* The same after a call whose write failed because the caller closed the read end */
+static void
+test_portal_retrieve_secret_caller_gone (Test *test,
+					 gconstpointer unused)
+{
+	g_autoptr(GUnixFDList) fd_list = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GError) close_error = NULL;
+	gint fds[2];
+	gint fd_index;
+
+	g_assert_true (g_unix_open_pipe (fds, FD_CLOEXEC, NULL));
+	fd_list = g_unix_fd_list_new ();
+	fd_index = g_unix_fd_list_append (fd_list, fds[1], NULL);
+	g_assert_cmpint (fd_index, >=, 0);
+	close (fds[1]);
+	close (fds[0]);
+
+	error = send_retrieve_secret (test, fd_list, fd_index);
+	g_assert_error (error, G_IO_ERROR, G_IO_ERROR_BROKEN_PIPE);
+
+	close_error = close_request (test);
+	g_assert_error (close_error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD);
+
+	call_retrieve_secret (test);
+}
+
+/*
  * A call that fails, here because the unlock prompt is cancelled, closes
  * the caller's descriptor, so the caller reads end of file.
  */
@@ -247,6 +316,10 @@ main (int argc, char **argv)
 	            setup, test_portal_retrieve_secret, teardown);
 	g_test_add ("/secret-portal/portal-retrieve-secret-locked", Test, NULL,
 	            setup_locked, test_portal_retrieve_secret_locked, teardown);
+	g_test_add ("/secret-portal/portal-retrieve-secret-after-close", Test, NULL,
+	            setup, test_portal_retrieve_secret_after_close, teardown);
+	g_test_add ("/secret-portal/portal-retrieve-secret-caller-gone", Test, NULL,
+	            setup, test_portal_retrieve_secret_caller_gone, teardown);
 	g_test_add ("/secret-portal/portal-retrieve-secret-failure-closes-fd", Test, NULL,
 	            setup_locked, test_portal_retrieve_secret_failure_closes_fd, teardown);
 
