@@ -415,11 +415,13 @@ portal_method_retrieve_secret (GkdExportedPortal *skeleton,
 	GError *error = NULL;
 	guint8 *value = NULL;
 	gsize n_value = 0;
-	GOutputStream *stream;
+	g_autoptr(GOutputStream) stream = NULL;
 	GVariantBuilder builder;
 
 	g_variant_get (arg_fd, "h", &idx);
 	fd = g_unix_fd_list_get (fd_list, idx, NULL);
+	/* Freeing the stream closes the descriptor, also when the call fails */
+	stream = g_unix_output_stream_new (fd, TRUE);
 
 	g_clear_object (&self->request_skeleton);
 	self->request_skeleton = gkd_exported_portal_request_skeleton_new ();
@@ -457,15 +459,13 @@ portal_method_retrieve_secret (GkdExportedPortal *skeleton,
 	}
 
 	/* Write the secret value to the file descriptor */
-	stream = g_unix_output_stream_new (fd, TRUE);
 	if (!g_output_stream_write_all (stream, value, n_value, NULL, NULL, &error)) {
 		g_free (value);
-		g_object_unref (stream);
 		g_dbus_method_invocation_take_error (invocation, error);
 		return TRUE;
 	}
 	g_free (value);
-	g_object_unref (stream);
+	g_clear_object (&stream);
 
 	g_variant_builder_init (&builder, G_VARIANT_TYPE ("a{sv}"));
 	gkd_exported_portal_complete_retrieve_secret (skeleton,
