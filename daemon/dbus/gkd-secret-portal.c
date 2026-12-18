@@ -461,11 +461,16 @@ portal_method_retrieve_secret (GkdExportedPortal *skeleton,
 	/* Write the secret value to the file descriptor */
 	if (!g_output_stream_write_all (stream, value, n_value, NULL, NULL, &error)) {
 		g_free (value);
+		g_clear_object (&self->request_skeleton);
 		g_dbus_method_invocation_take_error (invocation, error);
 		return TRUE;
 	}
 	g_free (value);
 	g_clear_object (&stream);
+
+	/* Unexport the request before replying. Otherwise a Close from the portal
+	 * frontend after the reply cancels self->cancellable for all later calls. */
+	g_clear_object (&self->request_skeleton);
 
 	g_variant_builder_init (&builder, G_VARIANT_TYPE ("a{sv}"));
 	gkd_exported_portal_complete_retrieve_secret (skeleton,
