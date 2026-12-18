@@ -36,6 +36,7 @@
 #include <gio/gunixfdlist.h>
 #include <gio/gunixinputstream.h>
 #include <fcntl.h>
+#include <unistd.h>
 
 typedef struct {
 	TestService service;
@@ -115,26 +116,15 @@ setup_locked (Test *test,
 	g_variant_unref (retval);
 }
 
-static void
-call_retrieve_secret (Test *test)
+/* Calls RetrieveSecret and returns its error, if any */
+static GError *
+send_retrieve_secret (Test *test,
+		      GUnixFDList *fd_list,
+		      gint fd_index)
 {
-	GUnixFDList *fd_list;
-	gint fds[2];
-	gint fd_index;
 	GError *error = NULL;
-	gboolean ret;
 	g_autoptr(GVariant) reply = NULL;
-	g_autoptr(GInputStream) stream = NULL;
 	GVariantBuilder options;
-
-	ret = g_unix_open_pipe (fds, FD_CLOEXEC, &error);
-	g_assert_true (ret);
-	g_assert_no_error (error);
-
-	fd_list = g_unix_fd_list_new ();
-	fd_index = g_unix_fd_list_append (fd_list, fds[1], &error);
-	g_assert_no_error (error);
-	close (fds[1]);
 
 	g_variant_builder_init (&options, G_VARIANT_TYPE ("a{sv}"));
 	reply = g_dbus_connection_call_with_unix_fd_list_sync (test->service.connection,
@@ -153,11 +143,38 @@ call_retrieve_secret (Test *test)
 							       fd_list, NULL,
 							       NULL,
 							       &error);
-	g_object_unref (fd_list);
-	g_assert_no_error (error);
-	g_assert_nonnull (reply);
+	return error;
+}
 
-	stream = g_unix_input_stream_new (fds[0], TRUE);
+/* Passes the write end of a new pipe to RetrieveSecret and returns the read end */
+static gint
+retrieve_secret_into_pipe (Test *test,
+			   GError **error)
+{
+	g_autoptr(GUnixFDList) fd_list = NULL;
+	gint fds[2];
+	gint fd_index;
+
+	g_assert_true (g_unix_open_pipe (fds, FD_CLOEXEC, NULL));
+	fd_list = g_unix_fd_list_new ();
+	fd_index = g_unix_fd_list_append (fd_list, fds[1], NULL);
+	g_assert_cmpint (fd_index, >=, 0);
+	close (fds[1]);
+
+	*error = send_retrieve_secret (test, fd_list, fd_index);
+	return fds[0];
+}
+
+static void
+call_retrieve_secret (Test *test)
+{
+	GError *error = NULL;
+	gboolean ret;
+	g_autoptr(GInputStream) stream = NULL;
+
+	stream = g_unix_input_stream_new (retrieve_secret_into_pipe (test, &error), TRUE);
+	g_assert_no_error (error);
+
 	ret = g_input_stream_read_all (stream, test->buffer, sizeof(test->buffer),
 				       &test->bytes_read, NULL, &error);
 	g_assert_no_error (error);
@@ -196,6 +213,28 @@ test_portal_retrieve_secret_locked (Test *test,
 	g_assert_cmpmem (buffer, bytes_read, test->buffer, test->bytes_read);
 }
 
+/*
+ * A call that fails, here because the unlock prompt is cancelled, closes
+ * the caller's descriptor, so the caller reads end of file.
+ */
+static void
+test_portal_retrieve_secret_failure_closes_fd (Test *test,
+					       gconstpointer unused)
+{
+	g_autoptr(GError) error = NULL;
+	GPollFD poll_fd = { -1, G_IO_IN | G_IO_HUP, 0 };
+	gchar byte;
+
+	gcr_mock_prompter_expect_password_cancel ();
+
+	poll_fd.fd = retrieve_secret_into_pipe (test, &error);
+	g_assert_nonnull (error);
+
+	g_assert_cmpint (g_poll (&poll_fd, 1, 5000), ==, 1);
+	g_assert_cmpint (read (poll_fd.fd, &byte, 1), ==, 0);
+	close (poll_fd.fd);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -208,6 +247,8 @@ main (int argc, char **argv)
 	            setup, test_portal_retrieve_secret, teardown);
 	g_test_add ("/secret-portal/portal-retrieve-secret-locked", Test, NULL,
 	            setup_locked, test_portal_retrieve_secret_locked, teardown);
+	g_test_add ("/secret-portal/portal-retrieve-secret-failure-closes-fd", Test, NULL,
+	            setup_locked, test_portal_retrieve_secret_failure_closes_fd, teardown);
 
 	return egg_tests_run_with_loop ();
 }
